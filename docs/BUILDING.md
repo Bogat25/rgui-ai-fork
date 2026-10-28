@@ -56,6 +56,9 @@ weights. `installer` creates `installer/RGui-AI-<version>-setup.exe` and its
 `.sha256`. Add `-Offline` to include both verified models in an
 `-offline-setup.exe`. Slim installers omit the models. Build current sources before packaging:
 the RGui installer command stages an existing build rather than compiling it.
+`split` cuts both verified models, as one series, into `pieces/ILA_1.jpg`, `ILA_2.jpg`, … of
+`-PieceMB` (default 500, in units of 1,000,000 bytes) for copying by hand. RGui
+joins and verifies the pieces when the assistant first opens.
 `deploy -Drive E:` copies the distribution to removable storage; review its
 destination and preservation behavior in the detailed setup guide before use.
 

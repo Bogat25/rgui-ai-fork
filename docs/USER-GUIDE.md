@@ -8,6 +8,13 @@ Select a writable folder. The installer contains R, the assistant, and the CPU
 runtime. The SourceForge offline installer includes both models. Slim installers
 offer their download separately. See [release setup](../release/SOURCEFORGE.md).
 
+Without internet, a slim installation can take the models in pieces instead.
+Copy every `ILA_1.jpg`, `ILA_2.jpg`, … file from `rgui.cmd split` into
+`R/ai/models` without renaming it, then
+press **Ctrl+T**. RGui joins the pieces in the background, checks the result
+against the pinned SHA-256, and deletes the pieces. If a piece is missing or
+damaged, RGui reports it and keeps the pieces.
+
 For a portable setup, assemble the distribution with `rgui.cmd package` and copy
 the contents of BuildRoot's `dist` directory to a writable folder or USB drive:
 

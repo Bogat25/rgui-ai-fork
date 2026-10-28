@@ -989,17 +989,44 @@ static int ai_file_exists(const char *path)
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+/* 'rgui split' leaves the model and the picture reader as one series of
+   pieces, ILA_1.jpg, ILA_2.jpg, ... (only their names are pictures'):
+   the model's bytes, then the picture reader's.  Copied into the models
+   folder by hand on a computer without internet, they are joined the
+   first time the assistant opens. */
+#define AI_PIECES     "ILA"
+#define AI_MAX_PIECES 999
+
+/* Piece i (from 1), beside the model, in out; whether it is there. */
+static int ai_piece_name(int i, char *out, size_t outlen)
+{
+    const char *sl = strrchr(CFG.model, '\\');
+    if (sl)
+	snprintf(out, outlen, "%.*s\\%s_%d.jpg", (int) (sl - CFG.model), CFG.model,
+		 AI_PIECES, i);
+    else
+	snprintf(out, outlen, "%s_%d.jpg", AI_PIECES, i);
+    return ai_file_exists(out);
+}
+
+static int ai_has_pieces(void)
+{
+    char first[MAX_PATH + 32];
+    return CFG.model[0] && ai_piece_name(1, first, sizeof first);
+}
+
 /* The picture reader is switched on and on disk. */
 static int ai_vision_ready(void)
 {
     return CFG.vision && CFG.vision_model[0] && ai_file_exists(CFG.vision_model);
 }
 
-/* It is switched on, not on disk, and there is somewhere to fetch it. */
+/* It is switched on, not on disk, and there is somewhere to get it
+   from: the pieces, or a download. */
 static int ai_vision_missing(void)
 {
-    return CFG.vision && CFG.vision_model[0] && CFG.vision_url[0] &&
-	!ai_file_exists(CFG.vision_model);
+    return CFG.vision && CFG.vision_model[0] && !ai_file_exists(CFG.vision_model) &&
+	(CFG.vision_url[0] || ai_has_pieces());
 }
 
 /* Whether the running server was started with the picture reader. */
@@ -1622,6 +1649,19 @@ static long long ai_file_size_w(const wchar_t *path)
     return ((long long) a.nFileSizeHigh << 32) | a.nFileSizeLow;
 }
 
+/* Free bytes on the drive a file goes to, or -1 if unknown. */
+static long long ai_free_beside(const wchar_t *path)
+{
+    wchar_t dir[MAX_PATH];
+    wcsncpy(dir, path, MAX_PATH - 1);
+    dir[MAX_PATH - 1] = L'\0';
+    wchar_t *sl = wcsrchr(dir, L'\\');
+    if (sl) *sl = L'\0';
+    ULARGE_INTEGER freeb;
+    if (!GetDiskFreeSpaceExW(dir, &freeb, NULL, NULL)) return -1;
+    return (long long) freeb.QuadPart;
+}
+
 /* SHA-256 of a file as 64 lower-case hex digits.  Honours g_cancel. */
 static int ai_sha256_file(const wchar_t *path, char out[65])
 {
@@ -1690,18 +1730,12 @@ static int ai_download_file(const char *url, const char *dest,
 
     if (!(expect > 0 && have == expect)) {
 	/* Room for what is still to come, plus a margin. */
-	wchar_t dir[MAX_PATH];
-	wcsncpy(dir, wdest, MAX_PATH - 1);
-	dir[MAX_PATH - 1] = L'\0';
-	wchar_t *sl = wcsrchr(dir, L'\\');
-	if (sl) *sl = L'\0';
-	ULARGE_INTEGER freeb;
-	if (expect > 0 && GetDiskFreeSpaceExW(dir, &freeb, NULL, NULL) &&
-	    (long long) freeb.QuadPart < expect - have + (64LL << 20)) {
+	long long freeb = ai_free_beside(wdest);
+	if (expect > 0 && freeb >= 0 && freeb < expect - have + (64LL << 20)) {
 	    snprintf(err, errlen,
 		     "Not enough free space for the AI model: it needs %.1f GB "
 		     "more, the drive has %.1f GB free.",
-		     (expect - have) / GB, (double) freeb.QuadPart / GB);
+		     (expect - have) / GB, freeb / GB);
 	    goto done;
 	}
 
@@ -1876,26 +1910,249 @@ done:
     return ok;
 }
 
-/* The model, then the picture reader: whichever of them is missing. */
+static volatile LONG g_joining = 0;     /* the download worker is joining pieces */
+
+/* One of the files that come out of the pieces. */
+typedef struct {
+    const char *path, *sha;
+    long long bytes;
+    int write;                  /* it is missing: written, else passed over */
+    wchar_t *wjoin;             /* <path>.join while it grows */
+    HANDLE out;
+    BCRYPT_HASH_HANDLE hh;
+} ai_joined;
+
+/* Join the pieces (ai_has_pieces) into whichever of the model and, with
+   want_vision, the picture reader is missing.  Each grows as
+   <file>.join and gets its real name only once its SHA-256 matches the
+   one in Rai.conf; then the pieces are deleted.  After a failure or
+   Stop the pieces stay as they were, and the next attempt starts over.
+   Returns 1, or 0 with a sentence in err.  Worker thread only, like
+   ai_download_file(). */
+static int ai_join_pieces(int want_vision, char *err, size_t errlen)
+{
+    ai_joined f[2] = {
+	{ CFG.model, CFG.model_sha256, CFG.model_bytes,
+	  !ai_file_exists(CFG.model), NULL, INVALID_HANDLE_VALUE, NULL },
+	{ CFG.vision_model, CFG.vision_sha256, CFG.vision_bytes,
+	  want_vision && !ai_file_exists(CFG.vision_model), NULL, INVALID_HANDLE_VALUE, NULL }
+    };
+    int ok = 0, n = 0, nf = 1, cur = 0;
+    long long total = 0, have = 0, need = 0, left = 0;
+    char piece[MAX_PATH + 32];
+    HANDLE in = INVALID_HANDLE_VALUE;
+    BCRYPT_ALG_HANDLE alg = NULL;
+    unsigned char *buf = (unsigned char *) malloc(1 << 20);
+    const double GB = 1e9;
+
+    err[0] = '\0';
+    InterlockedExchange(&g_joining, 1);
+    if (!buf) { snprintf(err, errlen, "Out of memory."); goto done; }
+    for (; n < AI_MAX_PIECES; n++) {
+	if (!ai_piece_name(n + 1, piece, sizeof piece)) break;
+	wchar_t *w = u8_to_wcs(piece);
+	long long sz = w ? ai_file_size_w(w) : -1;
+	free(w);
+	if (sz < 0) break;
+	total += sz;
+    }
+    /* The sizes say where the model ends and the picture reader begins,
+       and a missing or half-copied piece shows here, before anything is
+       read. */
+    if (CFG.model_bytes <= 0) {
+	snprintf(err, errlen, "Joining the pieces needs model_bytes in etc\\Rai.conf.");
+	goto done;
+    }
+    if (CFG.vision_bytes > 0 && total == CFG.model_bytes + CFG.vision_bytes)
+	nf = 2;
+    else if (total != CFG.model_bytes) {
+	snprintf(err, errlen, "The %d pieces add up to %.2f GB, not %.2f GB: "
+		 "one is missing or incomplete. Copy them again.", n, total / GB,
+		 (CFG.model_bytes + (CFG.vision_bytes > 0 ? CFG.vision_bytes : 0)) / GB);
+	goto done;
+    }
+    if (nf == 1) f[1].write = 0;
+    for (int i = 0; i < nf; i++) if (f[i].write) need += f[i].bytes;
+    wchar_t *wmodel = u8_to_wcs(CFG.model);
+    long long freeb = wmodel ? ai_free_beside(wmodel) : -1;
+    free(wmodel);
+    if (freeb >= 0 && freeb < need + (64LL << 20)) {
+	snprintf(err, errlen, "Not enough free space to join the AI model from its "
+		 "pieces: it needs %.1f GB, the drive has %.1f GB free.",
+		 need / GB, freeb / GB);
+	goto done;
+    }
+
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) < 0) {
+	snprintf(err, errlen, "Could not check the AI model (no SHA-256).");
+	goto done;
+    }
+    for (int i = 0; i < nf; i++) {
+	if (!f[i].write) continue;
+	wchar_t *w = u8_to_wcs(f[i].path);
+	f[i].wjoin = w ? (wchar_t *) malloc((wcslen(w) + 6) * sizeof(wchar_t)) : NULL;
+	if (f[i].wjoin) { wcscpy(f[i].wjoin, w); wcscat(f[i].wjoin, L".join"); }
+	free(w);
+	if (!f[i].wjoin) { snprintf(err, errlen, "Out of memory."); goto done; }
+	f[i].out = CreateFileW(f[i].wjoin, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+			       FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f[i].out == INVALID_HANDLE_VALUE) {
+	    snprintf(err, errlen, "Cannot write the AI model file (Windows error "
+		     "%lu). Is the folder read-only?", (unsigned long) GetLastError());
+	    goto done;
+	}
+	/* Checked on the way through: a pendrive is read once, not twice. */
+	if (f[i].sha[0] && BCryptCreateHash(alg, &f[i].hh, NULL, 0, NULL, 0, 0) < 0) {
+	    f[i].hh = NULL;
+	    snprintf(err, errlen, "Could not check the AI model (no SHA-256).");
+	    goto done;
+	}
+    }
+
+    DWORD last = GetTickCount() - 2000;
+    left = f[0].bytes;
+    for (int p = 1; p <= n; p++) {
+	ai_piece_name(p, piece, sizeof piece);
+	wchar_t *w = u8_to_wcs(piece);
+	if (w) in = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+				FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+	free(w);
+	if (in == INVALID_HANDLE_VALUE) {
+	    snprintf(err, errlen, "Cannot read %s_%d.jpg (Windows error %lu).",
+		     AI_PIECES, p, (unsigned long) GetLastError());
+	    goto done;
+	}
+	for (;;) {
+	    DWORD got = 0;
+	    if (g_cancel) {
+		snprintf(err, errlen, "Joining the AI model was stopped. Open the "
+			 "assistant again to start it over.");
+		goto done;
+	    }
+	    if (!ReadFile(in, buf, 1 << 20, &got, NULL)) {
+		snprintf(err, errlen, "Cannot read %s_%d.jpg (Windows error %lu).",
+			 AI_PIECES, p, (unsigned long) GetLastError());
+		goto done;
+	    }
+	    if (got == 0) break;
+	    /* One read may end the model and begin the picture reader. */
+	    for (DWORD at = 0; at < got; ) {
+		if (left == 0) {
+		    if (cur + 1 >= nf) {
+			snprintf(err, errlen, "The pieces changed while they were "
+				 "joined. Open the assistant again.");
+			goto done;
+		    }
+		    left = f[++cur].bytes;
+		}
+		DWORD k = (DWORD) (got - at < left ? got - at : left), wr = 0;
+		if (f[cur].hh && BCryptHashData(f[cur].hh, buf + at, k, 0) < 0) {
+		    snprintf(err, errlen, "Could not check the AI model.");
+		    goto done;
+		}
+		if (f[cur].write &&
+		    (!WriteFile(f[cur].out, buf + at, k, &wr, NULL) || wr != k)) {
+		    snprintf(err, errlen, "Writing the AI model failed (Windows error "
+			     "%lu). Is the drive full?", (unsigned long) GetLastError());
+		    goto done;
+		}
+		at += k;
+		left -= k;
+	    }
+	    have += got;
+	    if (GetTickCount() - last >= 1000) {
+		last = GetTickCount();
+		w_status("Joining the AI model from its pieces: %.2f of %.2f GB (%d%%). "
+			 "R stays usable; Stop cancels.", have / GB, total / GB,
+			 (int) (100.0 * (double) have / (double) total));
+	    }
+	}
+	CloseHandle(in);
+	in = INVALID_HANDLE_VALUE;
+    }
+
+    /* Every file is checked before any gets its real name. */
+    for (int i = 0; i < nf; i++) {
+	if (!f[i].write) continue;
+	CloseHandle(f[i].out);
+	f[i].out = INVALID_HANDLE_VALUE;
+	if (!f[i].hh) continue;
+	unsigned char dig[32];
+	char sum[65];
+	if (BCryptFinishHash(f[i].hh, dig, sizeof dig, 0) < 0) {
+	    snprintf(err, errlen, "Could not check the AI model.");
+	    goto done;
+	}
+	for (int k = 0; k < 32; k++) snprintf(sum + 2 * k, 3, "%02x", dig[k]);
+	if (strcasecmp(sum, f[i].sha) != 0) {
+	    snprintf(err, errlen, "The pieces do not make up the AI model "
+		     "(checksum mismatch). Copy them again.");
+	    goto done;
+	}
+    }
+    for (int i = 0; i < nf; i++) {
+	if (!f[i].write) continue;
+	wchar_t *w = u8_to_wcs(f[i].path);
+	BOOL moved = w && MoveFileExW(f[i].wjoin, w,
+				      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+	free(w);
+	if (!moved) {
+	    snprintf(err, errlen, "Could not put the joined model in place "
+		     "(Windows error %lu).", (unsigned long) GetLastError());
+	    goto done;
+	}
+    }
+    for (int p = 1; p <= n; p++) {
+	if (!ai_piece_name(p, piece, sizeof piece)) continue;
+	wchar_t *w = u8_to_wcs(piece);
+	if (w) DeleteFileW(w);
+	free(w);
+    }
+    ok = 1;
+
+done:
+    if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
+    for (int i = 0; i < 2; i++) {
+	if (f[i].out != INVALID_HANDLE_VALUE) CloseHandle(f[i].out);
+	if (!ok && f[i].wjoin) DeleteFileW(f[i].wjoin);
+	if (f[i].hh) BCryptDestroyHash(f[i].hh);
+	free(f[i].wjoin);
+    }
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    free(buf);
+    InterlockedExchange(&g_joining, 0);
+    return ok;
+}
+
+/* The model, then the picture reader: whichever of them is missing,
+   joined from the pieces when they are there, else downloaded. */
 static unsigned __stdcall ai_download_worker(void *unused)
 {
     char err[512];
     int ok = 1;
-    int need_model  = CFG.model[0] && CFG.model_url[0] && !ai_file_exists(CFG.model);
+    int pieces = ai_has_pieces();       /* asked now: they are gone once joined */
+    int need_model  = CFG.model[0] && !ai_file_exists(CFG.model) &&
+		      (CFG.model_url[0] || pieces);
     int need_vision = ai_vision_missing();
     g_dl_done = g_dl_all = 0;
-    if ((!need_model || CFG.model_bytes > 0) && (!need_vision || CFG.vision_bytes > 0))
-	g_dl_all = (need_model ? CFG.model_bytes : 0) + (need_vision ? CFG.vision_bytes : 0);
-    if (need_model) {
-	ok = ai_download_file(CFG.model_url, CFG.model, CFG.model_sha256,
-			      CFG.model_bytes, err, sizeof err);
-	g_dl_done += CFG.model_bytes;
+    if (pieces)
+	ok = ai_join_pieces(need_vision, err, sizeof err);
+    else {
+	if ((!need_model || CFG.model_bytes > 0) && (!need_vision || CFG.vision_bytes > 0))
+	    g_dl_all = (need_model ? CFG.model_bytes : 0) + (need_vision ? CFG.vision_bytes : 0);
+	if (need_model) {
+	    ok = ai_download_file(CFG.model_url, CFG.model, CFG.model_sha256,
+				  CFG.model_bytes, err, sizeof err);
+	    g_dl_done += CFG.model_bytes;
+	}
+	if (ok && need_vision)
+	    ok = ai_download_file(CFG.vision_url, CFG.vision_model, CFG.vision_sha256,
+				  CFG.vision_bytes, err, sizeof err);
     }
-    if (ok && need_vision)
-	ok = ai_download_file(CFG.vision_url, CFG.vision_model, CFG.vision_sha256,
-			      CFG.vision_bytes, err, sizeof err);
     g_dl_done = g_dl_all = 0;
-    if (ok)
+    if (ok && pieces)
+	w_status("The AI model is joined from its pieces.");
+    else if (ok)
 	w_status(need_model ? "The AI model is downloaded."
 		 : "The picture reader is downloaded.");
     else
@@ -2789,36 +3046,15 @@ static long long ai_left_to_fetch(const char *path, long long bytes)
 
 static int g_vision_declined = 0;     /* asked once this session; said no */
 
-/* Offer to download what is missing: the model (the picture reader comes
-   with it), or, the model being there, the picture reader alone.
-   want_vision: pictures are about to be sent.  Returns 1 when the caller
-   must not go on -- no model, a download running or just started, or
-   pictures without a reader -- and 0 when it can. */
-static int ai_offer_download(int want_vision)
+/* The question that offers a download: of the model, with the picture
+   reader too when vision is set, or of the picture reader alone. */
+static const char *ai_download_question(int model, int vision)
 {
-    int need_model  = ai_model_missing() && CFG.model_url[0];
-    int need_vision = ai_vision_missing();
-    if (want_vision && !need_vision && !ai_vision_ready()) {
-	ai_set_status(CFG.vision
-		      ? "Pictures need the picture reader (vision_model in etc\\Rai.conf), "
-			"and it is not on this computer."
-		      : "Reading pictures is switched off (vision = no in etc\\Rai.conf).");
-	return 1;
-    }
-    if (!need_model && !need_vision) return 0;
-    int blocks = need_model || want_vision;
-    if (g_downloading) {
-	ai_set_status("The AI model is still downloading. Stop pauses it.");
-	return 1;
-    }
-    if (g_busy) return blocks;
-    if (!need_model && !want_vision && g_vision_declined) return 0;
-
-    char q[900];
-    long long vleft = need_vision ? ai_left_to_fetch(CFG.vision_model, CFG.vision_bytes) : 0;
-    if (need_model) {
+    static char q[900];
+    long long vleft = vision ? ai_left_to_fetch(CFG.vision_model, CFG.vision_bytes) : 0;
+    if (model) {
 	long long mleft = ai_left_to_fetch(CFG.model, CFG.model_bytes);
-	long long all = CFG.model_bytes + (need_vision ? CFG.vision_bytes : 0);
+	long long all = CFG.model_bytes + (vision ? CFG.vision_bytes : 0);
 	long long left = mleft + vleft;
 	if (CFG.model_bytes <= 0)
 	    snprintf(q, sizeof q,
@@ -2839,7 +3075,38 @@ static int ai_offer_download(int want_vision)
 		 "photos of exercises. That needs one more download of %.1f GB, "
 		 "once.\n\nDownload it now? It runs in the background and R stays "
 		 "usable; the assistant answers again when it is done.", vleft / 1e9);
-    if (askyesno(q) != YES) {
+    return q;
+}
+
+/* Offer to download what is missing: the model (the picture reader comes
+   with it), or, the model being there, the picture reader alone.  The
+   pieces, when they are in the models folder, are joined instead,
+   without asking.  want_vision: pictures are about to be sent.  Returns
+   1 when the caller must not go on -- no model, a download running or
+   just started, or pictures without a reader -- and 0 when it can. */
+static int ai_offer_download(int want_vision)
+{
+    int pieces = ai_has_pieces();
+    int need_model  = ai_model_missing() && (CFG.model_url[0] || pieces);
+    int need_vision = ai_vision_missing();
+    if (want_vision && !need_vision && !ai_vision_ready()) {
+	ai_set_status(CFG.vision
+		      ? "Pictures need the picture reader (vision_model in etc\\Rai.conf), "
+			"and it is not on this computer."
+		      : "Reading pictures is switched off (vision = no in etc\\Rai.conf).");
+	return 1;
+    }
+    if (!need_model && !need_vision) return 0;
+    int blocks = need_model || want_vision;
+    if (g_downloading) {
+	ai_set_status(g_joining ? "The AI model is still being joined from its pieces."
+		      : "The AI model is still downloading. Stop pauses it.");
+	return 1;
+    }
+    if (g_busy) return blocks;
+    if (!need_model && !want_vision && g_vision_declined && !pieces) return 0;
+
+    if (!pieces && askyesno(ai_download_question(need_model, need_vision)) != YES) {
 	if (need_model)
 	    ai_set_status("The AI model is not downloaded. Send a question to be asked again.");
 	else {
@@ -2854,7 +3121,8 @@ static int ai_offer_download(int want_vision)
     InterlockedExchange(&g_cancel, 0);
     InterlockedExchange(&g_downloading, 1);
     ai_set_busy(1);
-    ai_set_status("Starting the download...");
+    ai_set_status(pieces ? "Joining the AI model from its pieces..."
+		  : "Starting the download...");
     unsigned tid;
     HANDLE th = (HANDLE) _beginthreadex(NULL, 0, ai_download_worker, NULL, 0, &tid);
     if (!th) {

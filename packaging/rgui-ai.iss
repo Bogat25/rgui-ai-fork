@@ -87,6 +87,10 @@ Type: files; Name: "{app}\R\ai\models\Qwen3.5-4B-Q4_K_M.gguf"
 Type: files; Name: "{app}\R\ai\models\Qwen3.5-4B-Q4_K_M.gguf.part"
 Type: files; Name: "{app}\R\ai\models\Qwen3.5-4B-mmproj-F16.gguf"
 Type: files; Name: "{app}\R\ai\models\Qwen3.5-4B-mmproj-F16.gguf.part"
+; Pieces copied in by hand ('rgui split') and a join that was stopped.
+Type: files; Name: "{app}\R\ai\models\ILA_*.jpg"
+Type: files; Name: "{app}\R\ai\models\Qwen3.5-4B-Q4_K_M.gguf.join"
+Type: files; Name: "{app}\R\ai\models\Qwen3.5-4B-mmproj-F16.gguf.join"
 Type: filesandordirs; Name: "{app}\work\tmp"
 ; {app}\work itself (the R workspace, history and packages) is left alone.
 

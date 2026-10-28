@@ -32,6 +32,8 @@
                   -Installer installs, upgrades and uninstalls the setup.exe
         package   assemble the pendrive layout in <BuildRoot>\dist
         installer build a per-user setup EXE; -Offline includes both models
+        split     cut both models into pieces (-PieceMB, default 500) that
+                  RGui joins again when they are copied into ai\models
         deploy    copy dist to a pendrive (-Drive E:), keeping course notes
         clean     delete the build tree; downloads are kept
 
@@ -46,7 +48,7 @@
 param(
     [Parameter(Position = 0)]
     [ValidateSet('doctor', 'fetch', 'full', 'quick', 'run', 'dev', 'test',
-                 'package', 'installer', 'deploy', 'clean')]
+                 'package', 'installer', 'split', 'deploy', 'clean')]
     [string]$Command = 'doctor',
 
     # Where the build tree, downloads, logs and dist live.  No spaces.
@@ -89,7 +91,10 @@ param(
     [string]$Version = '',
 
     # installer: ISCC.exe to use; found automatically when empty.
-    [string]$InnoSetup = ''
+    [string]$InnoSetup = '',
+
+    # split: size of each piece in MB (1,000,000 bytes).
+    [int]$PieceMB = 500
 )
 
 Set-StrictMode -Version 2.0
@@ -877,6 +882,9 @@ function Invoke-InstallerTests {
 
         # Uninstall: the program and the downloaded model go, the work folder stays.
         Set-Content -Path (Join-Path $app 'R\ai\models\stand-in.gguf') -Value 'model'
+        Set-Content -Path (Join-Path $app 'R\ai\models\ILA_1.jpg') -Value 'piece'
+        Set-Content -Path (Join-Path $app 'R\ai\models\ILA_12.jpg') -Value 'piece'
+        Set-Content -Path (Join-Path $app "R\ai\models\$VisionFile.join") -Value 'stopped join'
         New-Item -ItemType Directory -Force -Path (Join-Path $app 'work') | Out-Null
         Set-Content -Path (Join-Path $app 'work\my-analysis.R') -Value 'x <- 1'
         $p = Start-Process -FilePath (Join-Path $app 'unins000.exe') -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'
@@ -885,6 +893,10 @@ function Invoke-InstallerTests {
         It 'program files removed' (-not (Test-Path (Join-Path $app 'R\bin\x64\Rgui.exe')))
         It 'custom model preserved' (Test-Path (Join-Path $app 'R\ai\models\stand-in.gguf'))
         It 'owned default model removed' (-not (Test-Path (Join-Path $app "R\ai\models\$ModelFile")))
+        It 'leftover model pieces and joins removed' `
+           (-not (Test-Path (Join-Path $app 'R\ai\models\ILA_1.jpg')) -and
+            -not (Test-Path (Join-Path $app 'R\ai\models\ILA_12.jpg')) -and
+            -not (Test-Path (Join-Path $app "R\ai\models\$VisionFile.join")))
         It 'work folder kept' (Test-Path (Join-Path $app 'work\my-analysis.R'))
         It 'Start menu shortcut removed' (-not (Test-Path $lnk))
         It 'uninstall entry removed' (-not (Test-Path $key))
@@ -1002,6 +1014,70 @@ function Invoke-Installer {
     Note "sha256 $sha"
 }
 
+# The model and its picture reader as one series of pieces, ILA_1.jpg,
+# ILA_2.jpg, ...: the model's bytes, then the picture reader's.  For a
+# computer that cannot download them: install the slim setup.exe, copy
+# the pieces into R\ai\models, and RGui joins and checks them the first
+# time the assistant opens (ai_join_pieces in aichat.c, which also knows
+# the name, AI_PIECES).
+function Invoke-Split {
+    if ($PieceMB -lt 1) { Stop-WithError '-PieceMB must be at least 1' }
+    $size = [long]$PieceMB * 1000000
+    # RGui looks for ILA_1.jpg to ILA_999.jpg.
+    if ([Math]::Ceiling(($ModelSize + $VisionSize) / $size) -gt 999) {
+        Stop-WithError "-PieceMB $PieceMB makes more than 999 pieces"
+    }
+    $files = @(@{ Name = $ModelFile;  Size = $ModelSize;  Sha = $ModelSha256 },
+               @{ Name = $VisionFile; Size = $VisionSize; Sha = $VisionSha256 })
+    foreach ($f in $files) {
+        if (-not (Test-ModelFile (Join-Path $Cache $f.Name) $f.Size $f.Sha)) {
+            Stop-WithError "$($f.Name) is missing from $Cache or fails its SHA-256; run '.\rgui fetch'"
+        }
+    }
+    # Pieces of an earlier, different size would be joined with these.
+    $out = Join-Path $BuildRoot 'pieces'
+    if (Test-Path $out) { Remove-Item -Recurse -Force $out }
+    New-Item -ItemType Directory -Force -Path $out | Out-Null
+    Say "splitting the model and its picture reader into $PieceMB MB pieces"
+    $buf = New-Object byte[] (4MB)
+    $o = $null
+    $room = 0
+    $i = 0
+    try {
+        foreach ($f in $files) {
+            $in = [System.IO.File]::OpenRead((Join-Path $Cache $f.Name))
+            try {
+                while ($in.Position -lt $in.Length) {
+                    if ($room -eq 0) {
+                        if ($o) { $o.Dispose() }
+                        $i++
+                        # Named like pictures; their contents are the models' bytes.
+                        $o = [System.IO.File]::Create((Join-Path $out "ILA_$i.jpg"))
+                        $room = $size
+                    }
+                    $n = $in.Read($buf, 0, [int][Math]::Min($buf.Length, $room))
+                    if ($n -le 0) { Stop-WithError "unexpected end of $($f.Name)" }
+                    $o.Write($buf, 0, $n)
+                    $room -= $n
+                }
+            } finally { $in.Dispose() }
+        }
+    } finally { if ($o) { $o.Dispose() } }
+    for ($k = 1; $k -le $i; $k++) {
+        Note ('ILA_{0}.jpg  {1:N0} MB' -f $k, ((Get-Item (Join-Path $out "ILA_$k.jpg")).Length / 1e6))
+    }
+    [System.IO.File]::WriteAllText((Join-Path $out 'README.txt'), (@(
+        'ILA_1.jpg, ILA_2.jpg, ... together hold the RGui AI model and its',
+        'picture reader. They are named .jpg but are not pictures: picture',
+        'viewers cannot open them.',
+        '',
+        'Copy all of them, with their names unchanged, into the models folder',
+        'of an RGui AI installation: <install folder>\R\ai\models. Then open',
+        'the assistant (Ctrl+T). RGui joins the pieces, checks the result and',
+        'deletes the pieces; the status line shows the progress. A missing or',
+        'damaged piece is reported, and the pieces are kept.') -join "`r`n") + "`r`n")
+}
+
 function Invoke-Deploy {
     if (-not $Drive) { Stop-WithError 'deploy needs -Drive, e.g. -Drive E:' }
     $root = $Drive.TrimEnd('\', ':') + ':\'
@@ -1101,6 +1177,7 @@ function Show-Output([string]$Cmd) {
         { $_ -in 'full', 'quick', 'dev', 'run' } { @("Rgui.exe    $rgui") }
         'package'   { @("stick       $Dist   (copy its contents to the stick's root)") }
         'installer' { @("installer   $script:InstallerExe", "checksum    $script:InstallerExe.sha256") }
+        'split'     { @("pieces      $(Join-Path $BuildRoot 'pieces')") }
         'deploy'    { @("stick       " + $Drive.TrimEnd('\', ':') + ':\') }
         'fetch'     { @("downloads   $Cache") }
         'test'      { @("logs        $Logs") }
@@ -1131,6 +1208,7 @@ switch ($Command) {
     'test'    { Invoke-Test }
     'package' { Invoke-Package }
     'installer' { Invoke-Installer }
+    'split'   { Invoke-Split }
     'deploy'  { Invoke-Deploy }
     'clean'   { Invoke-Clean }
 }

@@ -50,6 +50,7 @@ rgui test -Real -Gui  every test there is, see below
 rgui package          assemble the stick layout in D:\rgui-build\dist
 rgui deploy -Drive E: copy it onto the stick
 rgui installer -Offline build RGui-AI-<version>-offline-setup.exe with both models
+rgui split            both models in 500 MB pieces, for copying by hand
 ```
 
 The build happens in `D:\rgui-build\tree`, not in the repository:
@@ -77,7 +78,7 @@ say), use `rgui full` instead; it is incremental too.
 
 | Command | What it proves | Time |
 |---|---|---|
-| `rgui test` | `aichat.c` compiles warning-free with the production flags; JSON, SSE, chunked HTTP, the `<think>` filter, Stop and a missing server behave; captured real `llama-server` output parses correctly; on real RichEdit controls, Markdown renders without its markup, emoji and characters Consolas lacks get fonts that have them, typed or set text in any script arrives whole; while an answer streams, a transcript scrolled up stays where it is, a selection is kept, and nothing is written while the mouse button is down in it; pictures are scaled and encoded (JPEG for photos), go into the request before the question, stay for follow-ups up to 4 per request and are left out without the picture reader; the model and the picture reader download in one go, or the reader alone; in the transcript (msftedit's RichEdit) a sent picture shows as a thumbnail that a click opens; the strip of attached pictures opens one on a click and removes one with its x | ~10 s |
+| `rgui test` | `aichat.c` compiles warning-free with the production flags; JSON, SSE, chunked HTTP, the `<think>` filter, Stop and a missing server behave; captured real `llama-server` output parses correctly; on real RichEdit controls, Markdown renders without its markup, emoji and characters Consolas lacks get fonts that have them, typed or set text in any script arrives whole; while an answer streams, a transcript scrolled up stays where it is, a selection is kept, and nothing is written while the mouse button is down in it; pictures are scaled and encoded (JPEG for photos), go into the request before the question, stay for follow-ups up to 4 per request and are left out without the picture reader; the model and the picture reader download in one go, or the reader alone; both are joined from pieces without a download, checked, and their pieces removed, while a missing or damaged piece, or Stop, keeps them all; in the transcript (msftedit's RichEdit) a sent picture shows as a thumbnail that a click opens; the strip of attached pictures opens one on a click and removes one with its x | ~10 s |
 | `rgui test -Real` | `aichat.c` starts the real `llama-server` itself (with the picture reader), the model loads, answers with a fenced code block, reads the number in a picture, and the server is stopped again | ~1 min |
 | `rgui test -Gui` | drives the built `Rgui.exe` through window messages: keyboard shortcut, panel, all buttons, hide/show/close, Copy code, To editor, R running console code **while** the model answers, the first-run download offer and the download itself, a missing model failing politely, the panel's full menu bar and menu-independent Ctrl+T, the Attach menu, answers without code (reported, clipboard untouched), To editor into an already open script, a question in Hungarian, Greek, Chinese and emoji reaching the transcript unchanged, answers shown without their Markdown code fences, Attach > Current plot sending the plot itself even with the panel covering it (checked by its colours, as the fake server received it), a click on an attached thumbnail opening it, a follow-up still carrying the picture, a screenshot pasted from the clipboard, its x and Remove pictures, the real model recognising a boxplot, and `llama-server` dying with Rgui | ~3–4 min |
 | `rgui test -Installer -Offline` | compiles a separate installer identity, installs into a folder containing spaces, verifies model hashes and local text/picture inference, starts RGui, checks upgrade preservation, and uninstalls while retaining work and custom models | several minutes |
@@ -175,6 +176,20 @@ if interrupted, uses the machine's proxy settings, and the file is only
 used once its SHA-256 matches the one in `Rai.conf`. After that,
 everything works offline. `model_url =` (empty) in `Rai.conf` turns the
 offer off; the model can then be copied into `R\ai\models\` by hand.
+
+On a computer without internet, the slim installer and the models in pieces
+can be used instead. `rgui split` writes `ILA_1.jpg` to `ILA_7.jpg` into
+`<BuildRoot>\pieces`. Together they hold the model's bytes, then the picture
+reader's. Each piece is 500 MB except the last; `-PieceMB` changes the size.
+Only the names say `.jpg`; picture viewers cannot open them. Copy the pieces,
+with their names unchanged, into `R\ai\models\` and open the assistant.
+RGui joins them in the background without asking, and the status line shows
+progress; Stop cancels. `model_bytes` and `vision_bytes` say where one file
+ends and the next begins. Each file is checked against `model_sha256` or
+`vision_sha256` before either is used; then the pieces are deleted. The drive
+needs room for the joined files while the pieces are still there. If a piece
+is missing, incomplete or damaged, RGui reports it, keeps all the pieces, and
+puts nothing in place.
 
 Qwen3.5-4B Q4_K_M is 2.7 GB on disk and needs roughly 3.5–4 GB of RAM at
 `ctx_size = 8192`; the picture reader adds about 1.6 GB while the

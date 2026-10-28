@@ -979,6 +979,159 @@ static void test_download_both(int port)
     free(sz);
 }
 
+/* ---- a model copied in as pieces ---------------------------------- */
+
+/* Cut data into ILA_1.jpg, ILA_2.jpg, ... of size bytes beside
+   CFG.model, as 'rgui split' does.  Returns how many. */
+static int make_pieces(const unsigned char *data, size_t n, size_t size)
+{
+    int count = 0;
+    for (size_t at = 0; at < n; at += size) {
+        char name[MAX_PATH + 32];
+        ai_piece_name(++count, name, sizeof name);
+        FILE *f = fopen(name, "wb");
+        if (!f) return 0;
+        fwrite(data + at, 1, n - at < size ? n - at : size, f);
+        fclose(f);
+    }
+    return count;
+}
+
+static int pieces_left(int count)
+{
+    int left = 0;
+    for (int i = 1; i <= count; i++) {
+        char name[MAX_PATH + 32];
+        if (ai_piece_name(i, name, sizeof name)) left++;
+    }
+    return left;
+}
+
+static void drop_pieces(int count)
+{
+    for (int i = 1; i <= count; i++) {
+        char name[MAX_PATH + 32];
+        if (ai_piece_name(i, name, sizeof name)) DeleteFileA(name);
+    }
+}
+
+static int sha_of(const char *path, char out[65])
+{
+    wchar_t *w = u8_to_wcs(path);
+    int ok = w && ai_sha256_file(w, out);
+    free(w);
+    return ok;
+}
+
+/* Pieces copied into the models folder by hand are joined into the
+   model and the picture reader, checked against their pinned SHA-256
+   and removed; a missing or damaged piece, or Stop, leaves them all
+   where they were and puts nothing in place. */
+static void test_join_pieces(void)
+{
+    char cwd[MAX_PATH], mjoin[MAX_PATH + 40], vjoin[MAX_PATH + 40];
+    char err[512], msha[65], vsha[65], check[65], last[MAX_PATH + 32];
+    GetCurrentDirectoryA(MAX_PATH, cwd);
+    aiconf saved = CFG;
+    snprintf(CFG.model, sizeof CFG.model, "%s\\join-model.gguf", cwd);
+    snprintf(CFG.vision_model, sizeof CFG.vision_model, "%s\\join-vision.gguf", cwd);
+    snprintf(mjoin, sizeof mjoin, "%s.join", CFG.model);
+    snprintf(vjoin, sizeof vjoin, "%s.join", CFG.vision_model);
+    CFG.model_url[0] = CFG.vision_url[0] = '\0';      /* offline: pieces only */
+    CFG.vision = 1;
+
+    /* The model, then the picture reader, in one series: the third
+       piece holds the end of the one and the start of the other, and
+       every piece is more than one read. */
+    const size_t nm = 2500000, nv = 1200000, n = nm + nv, size = 1000000;
+    unsigned char *data = (unsigned char *) malloc(n);
+    if (!data) { t_ok("pieces: test data", 0); CFG = saved; return; }
+    unsigned v = 12345;
+    for (size_t i = 0; i < n; i++) { v = v * 1103515245u + 12345u; data[i] = (unsigned char) (v >> 16); }
+    FILE *f = fopen(CFG.model, "wb");
+    if (f) { fwrite(data, 1, nm, f); fclose(f); }
+    f = fopen(CFG.vision_model, "wb");
+    if (f) { fwrite(data + nm, 1, nv, f); fclose(f); }
+    t_ok("pieces: reference checksums", sha_of(CFG.model, msha) && sha_of(CFG.vision_model, vsha));
+    DeleteFileA(CFG.model); DeleteFileA(CFG.vision_model);
+    snprintf(CFG.model_sha256, sizeof CFG.model_sha256, "%s", msha);
+    snprintf(CFG.vision_sha256, sizeof CFG.vision_sha256, "%s", vsha);
+    CFG.model_bytes = (long long) nm;
+    CFG.vision_bytes = (long long) nv;
+    InterlockedExchange(&g_cancel, 0);
+#define NOTHING_IN_PLACE (file_len(CFG.model) < 0 && file_len(CFG.vision_model) < 0 && \
+                          file_len(mjoin) < 0 && file_len(vjoin) < 0)
+
+    int count = make_pieces(data, n, size);
+    t_ok("pieces: ILA_1.jpg ... found beside the model", count == 4 && ai_has_pieces());
+    t_ok("pieces: count as a source without a download", ai_model_missing() && ai_vision_missing());
+    int ok = ai_join_pieces(1, err, sizeof err);
+    t_ok("pieces: joined into the model and the picture reader",
+         ok && file_len(CFG.model) == (long long) nm && file_len(CFG.vision_model) == (long long) nv);
+    t_ok("pieces: both have their pinned checksums",
+         ok && sha_of(CFG.model, check) && !strcmp(check, msha) &&
+         sha_of(CFG.vision_model, check) && !strcmp(check, vsha));
+    t_ok("pieces: deleted once joined", pieces_left(count) == 0 && !ai_has_pieces());
+    t_ok("pieces: no .join file left behind", file_len(mjoin) < 0 && file_len(vjoin) < 0);
+
+    /* With the model already there, only the picture reader is written. */
+    DeleteFileA(CFG.vision_model);
+    write_small(CFG.model, "x");
+    count = make_pieces(data, n, size);
+    ok = ai_join_pieces(1, err, sizeof err);
+    t_ok("pieces: a model already there is left alone",
+         ok && file_len(CFG.model) == 1 && sha_of(CFG.vision_model, check) && !strcmp(check, vsha));
+    t_ok("pieces: ... and the pieces are deleted", pieces_left(count) == 0);
+    DeleteFileA(CFG.model); DeleteFileA(CFG.vision_model);
+
+    /* The last piece never arrived. */
+    count = make_pieces(data, n, size);
+    ai_piece_name(count, last, sizeof last);
+    DeleteFileA(last);
+    ok = ai_join_pieces(1, err, sizeof err);
+    t_ok("pieces: a missing piece is reported", !ok && strstr(err, "missing"));
+    t_ok("pieces: ... nothing is put in place", NOTHING_IN_PLACE);
+    t_ok("pieces: ... the others are kept", pieces_left(count) == count - 1);
+    drop_pieces(count);
+
+    /* One byte of the picture reader changed on the way: the model,
+       although right, is not put in place either. */
+    data[3200000] ^= 0xFF;
+    count = make_pieces(data, n, size);
+    data[3200000] ^= 0xFF;
+    ok = ai_join_pieces(1, err, sizeof err);
+    t_ok("pieces: a damaged piece fails the checksum", !ok && strstr(err, "checksum"));
+    t_ok("pieces: ... nothing is put in place", NOTHING_IN_PLACE);
+    t_ok("pieces: ... the pieces are kept", pieces_left(count) == count);
+    drop_pieces(count);
+
+    /* Stop: the pieces wait for the next attempt. */
+    count = make_pieces(data, n, size);
+    InterlockedExchange(&g_cancel, 1);
+    ok = ai_join_pieces(1, err, sizeof err);
+    InterlockedExchange(&g_cancel, 0);
+    t_ok("pieces: Stop cancels joining", !ok && strstr(err, "stopped"));
+    t_ok("pieces: ... keeps the pieces, puts nothing in place",
+         pieces_left(count) == count && NOTHING_IN_PLACE);
+
+    /* The worker, as the panel starts it, offline. */
+    ai_download_worker(NULL);
+    t_ok("pieces: the worker joins them with no download address",
+         file_len(CFG.model) == (long long) nm && file_len(CFG.vision_model) == (long long) nv &&
+         pieces_left(count) == 0);
+    t_ok("pieces: nothing left to get afterwards", !ai_model_missing() && !ai_vision_missing());
+#undef NOTHING_IN_PLACE
+
+    /* The worker reports to the panel; there is none here. */
+    MSG m;
+    while (PeekMessage(&m, g_msgwin, WM_AI_STATUS, WM_AI_DLDONE, PM_REMOVE))
+        if (m.message == WM_AI_STATUS) free((void *) m.lParam);
+    DeleteFileA(CFG.model); DeleteFileA(CFG.vision_model);
+    drop_pieces(count);
+    CFG = saved;
+    free(data);
+}
+
 /* ---- against the real model -------------------------------------- */
 
 /* Drives the production path end to end: ai_worker() finds no server,
@@ -1146,6 +1299,7 @@ int main(int argc, char **argv)
     test_pictures();
     test_transcript_pictures();
     test_strip();
+    test_join_pieces();
 
     if (argc > 2) {
         /* argv[1] = port, argv[2] = file holding the expected answer */
