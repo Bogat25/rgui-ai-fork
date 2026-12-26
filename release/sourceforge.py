@@ -192,8 +192,7 @@ class OpenSshRemote:
         channel, version = manifest["channel"], manifest["version"]
         target = f"{self.root}/{channel}/{version}"
         self.batch([f'-mkdir "{self.root}"', f'-mkdir "{self.root}/{channel}"', f'-mkdir "{target}"'])
-        result = subprocess.run(["rsync", "--checksum", "--partial", "--partial-dir=.rsync-partial",
-                                 "--delay-updates", "--chmod=F644,D755", "-e", shlex.join(self.ssh),
+        result = subprocess.run(["rsync", "--checksum", "--inplace", "--chmod=F644,D755", "-e", shlex.join(self.ssh),
                                  "--", *(str(f) for f in files), f"{self.address}:{target}/"], capture_output=True)
         if result.returncode:
             raise ReleaseError("SourceForge upload failed; the previous default was preserved. Retry the release job.")
