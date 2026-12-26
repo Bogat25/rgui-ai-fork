@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,10 @@ HOST_FINGERPRINT = "209BDmH3jsRyO9UeGPPgLWPSegKmYCBIya0nR/AWWCY"
 VERSION = re.compile(r"[0-9]+(?:\.[0-9]+){2,3}(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?\Z")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 FORMAT = "sourceforge-release-v1"
+# SourceForge picks a mirror for each request, and some send only a few KB/s.
+SLOW_WINDOW = 30  # seconds
+SLOW_BYTES = SLOW_WINDOW * 2 * 1024 * 1024
+VERIFY_LIMIT = 75 * 60  # seconds for each file, inside the 120 minute job limit
 
 
 class ReleaseError(Exception):
@@ -96,27 +101,55 @@ def download_url(project: str, channel: str, version: str, name: str) -> str:
     return "https://downloads.sourceforge.net/project/" + path
 
 
-def verify_download(url: str, expected: dict, attempts: int = 20) -> None:
-    print("Verifying public mirror copy: " + expected["name"], flush=True)
-    for attempt in range(attempts):
+def verify_download(url: str, expected: dict, limit: float = VERIFY_LIMIT) -> None:
+    """Hash the whole public file. A slow or broken mirror is dropped and another one continues."""
+    name, total = expected["name"], expected["bytes"]
+    print("Verifying public mirror copy: " + name, flush=True)
+    deadline = time.monotonic() + limit
+    digest, size, failures = hashlib.sha256(), 0, 0
+    while True:
+        before, reason = size, "the mirror sent an incomplete file"
+        headers = {"User-Agent": "ForkReleasePublisher/1.0"}
+        if size:
+            headers["Range"] = f"bytes={size}-"
         try:
-            request = urllib.request.Request(url, headers={"User-Agent": "ForkReleasePublisher/1.0"})
-            with urllib.request.urlopen(request, timeout=120) as response:
-                digest = hashlib.sha256()
-                size = 0
-                while block := response.read(1024 * 1024):
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as response:
+                if response.status == 200:
+                    # An error page or an unfinished copy must not replace the bytes checked so far.
+                    if response.headers.get("Content-Length") != str(total):
+                        raise ReleaseError("the mirror does not have the complete file yet")
+                    digest, size, before = hashlib.sha256(), 0, 0
+                elif not size or response.headers.get("Content-Range") != f"bytes {size}-{total - 1}/{total}":
+                    raise ReleaseError("the mirror could not continue the download")
+                window, window_size = time.monotonic(), size
+                while block := response.read(64 * 1024):
                     size += len(block)
-                    if size > expected["bytes"]:
-                        raise ReleaseError("Mirror returned an oversized release file.")
+                    if size > total:
+                        break
                     digest.update(block)
-            if size == expected["bytes"] and digest.hexdigest() == expected["sha256"]:
-                return
-        except (OSError, urllib.error.URLError, ReleaseError):
-            pass
-        if attempt + 1 < attempts:
-            print(f"Waiting for a complete mirror copy (attempt {attempt + 1}/{attempts}).", flush=True)
-            time.sleep(min(30, 2 ** min(attempt, 5)))
-    raise ReleaseError("SourceForge mirror verification failed; the previous default was preserved.")
+                    now = time.monotonic()
+                    if now >= deadline:
+                        break
+                    if now - window >= SLOW_WINDOW:
+                        if size - window_size < SLOW_BYTES:
+                            reason = "the mirror was too slow"
+                            break
+                        window, window_size = now, size
+        except ReleaseError as error:
+            reason = str(error)
+        except (OSError, http.client.HTTPException):
+            reason = "the mirror was not available"
+        if size == total and digest.hexdigest() == expected["sha256"]:
+            return
+        if size >= total:
+            # Complete but wrong bytes. Nothing of this copy can be trusted.
+            digest, size, reason = hashlib.sha256(), 0, "the mirror sent different bytes"
+        failures = 0 if size > before else failures + 1
+        pause = min(30, 2 ** min(failures, 5))
+        if time.monotonic() + pause >= deadline:
+            raise ReleaseError("SourceForge mirror verification failed; the previous default was preserved.")
+        print(f"Trying another mirror, {reason} ({size * 100 // total}% checked).", flush=True)
+        time.sleep(pause)
 
 
 def set_windows_default(project: str, channel: str, version: str, filename: str, api_key: str) -> None:

@@ -186,11 +186,63 @@ class PublishingTests(unittest.TestCase):
                 with self.assertRaises(sf.ReleaseError):
                     remote.batch(['get "latest.json"'], missing_ok=True)
 
+    def verify_from(self, responses, content=b'good', limit=1000, step=0):
+        """Run the mirror check on a fake clock that moves `step` seconds for each read."""
+        expected={'name':'fixture.exe','bytes':len(content),'sha256':hashlib.sha256(content).hexdigest()}
+        clock=SimpleNamespace(now=0)
+        class Response(io.BytesIO):
+            def read(self,size=-1):
+                clock.now+=step
+                return super().read(min(size,1) if step else size)
+        def open_url(request,**_):
+            item=responses.pop(0) if len(responses)>1 else responses[0]
+            if isinstance(item,Exception):
+                raise item
+            status,content_range,body,*length=item
+            response=Response(body)
+            response.status=status
+            response.headers={'Content-Range':content_range,
+                              'Content-Length':str(length[0] if length else len(content))}
+            return response
+        def sleep(seconds):
+            clock.now+=seconds
+        with patch.object(sf.urllib.request,'urlopen',side_effect=open_url) as opened, \
+                patch.object(sf.time,'sleep',sleep), patch.object(sf.time,'monotonic',lambda:clock.now):
+            sf.verify_download('https://example.invalid/fixture.exe',expected,limit=limit)
+        return [call.args[0].get_header('Range') for call in opened.call_args_list]
+
     def test_bad_public_mirror_bytes_are_retried_and_rejected(self):
-        expected={'name':'fixture.exe','bytes':4,'sha256':hashlib.sha256(b'good').hexdigest()}
-        with patch.object(sf.urllib.request,'urlopen',side_effect=lambda *a,**k:io.BytesIO(b'bad!')), patch.object(sf.time,'sleep'):
-            with self.assertRaisesRegex(sf.ReleaseError,'mirror verification'):
-                sf.verify_download('https://example.invalid/fixture.exe',expected,attempts=2)
+        with self.assertRaisesRegex(sf.ReleaseError,'mirror verification'):
+            self.verify_from([(200,None,b'bad!')])
+        with self.assertRaisesRegex(sf.ReleaseError,'mirror verification'):
+            self.verify_from([(200,None,b'good and more')])
+        self.assertEqual(self.verify_from([(200,None,b'bad!'),(200,None,b'good')]),[None,None])
+
+    def test_interrupted_mirror_download_continues(self):
+        self.assertEqual(self.verify_from([(200,None,b'go'),OSError('reset'),(206,'bytes 2-3/4',b'od')]),
+                         [None,'bytes=2-','bytes=2-'])
+
+    def test_wrong_partial_copy_is_discarded(self):
+        self.assertEqual(self.verify_from([(200,None,b'xx'),(206,'bytes 2-3/4',b'od'),(200,None,b'good')]),
+                         [None,'bytes=2-',None])
+
+    def test_mirror_that_ignores_the_range_starts_again(self):
+        self.assertEqual(self.verify_from([(200,None,b'go'),(200,None,b'good')]),[None,'bytes=2-'])
+
+    def test_error_page_or_wrong_range_keeps_the_checked_bytes(self):
+        self.assertEqual(self.verify_from([(200,None,b'go'),(200,None,b'<html>',6),(206,'bytes 1-3/4',b'ood'),
+                                           (206,'bytes 2-3/4',b'od')]),
+                         [None,'bytes=2-','bytes=2-','bytes=2-'])
+
+    def test_slow_mirror_is_dropped_and_the_next_one_continues(self):
+        self.assertEqual(self.verify_from([(200,None,b'good'),(206,'bytes 2-3/4',b'od')],step=15),
+                         [None,'bytes=2-'])
+
+    def test_unavailable_mirrors_stop_at_the_time_limit(self):
+        with self.assertRaisesRegex(sf.ReleaseError,'mirror verification'):
+            self.verify_from([OSError('unavailable')])
+        with self.assertRaisesRegex(sf.ReleaseError,'mirror verification'):
+            self.verify_from([(200,None,b'good')],step=15,limit=20)
 
     def test_api_key_is_sent_in_https_body_and_never_in_diagnostics(self):
         result=io.BytesIO(json.dumps({'result':{'x_sf':{'default':'windows'}}}).encode())
